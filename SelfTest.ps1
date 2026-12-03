@@ -12,6 +12,8 @@ function Add-CtgTrialRoute($p,$guid){
 function Test-CtgTrialRoute($p,$id){$true}
 function Set-NetRoute($InputObject,$ValidLifetime,$PreferredLifetime,$Confirm){$InputObject.ValidLifetime=$ValidLifetime}
 function Remove-CtgTrialRoute($r){$script:row=$null}
+$rankCandidate=(Get-Item Function:Test-CtgNativeCandidate).ScriptBlock
+function Get-NetRoute($AddressFamily,$PolicyStore){$script:routes}
 function Test-CtgNativeCandidate($c,$r){$script:native}
 function Get-CtgBestRoute($ip){[pscustomobject]@{InterfaceIndex=42}}
 function Test-CtgHealthy($ip){$script:native}
@@ -44,3 +46,15 @@ Check (Invoke-CtgCycle $s $g -Apply) 'proxy-https-failed'
 $g.TunConfirmedOn=$false
 Check (Invoke-CtgCycle $s $g -Apply) 'tun-off-or-core-stopped'
 Check (Get-CtgTaskEnabledState $null) 'task-missing'
+
+$owned=[pscustomobject]@{CompartmentId=1;InstanceID='own';DestinationPrefix='198.18.0.11/32';InterfaceIndex=42;NextHop=$c.NextHop;RouteMetric=1;InterfaceMetric=1}
+$tun=$owned.PSObject.Copy();$tun.InstanceID='tun';$tun.DestinationPrefix='198.18.0.0/16'
+$default=$tun.PSObject.Copy();$default.InstanceID='default';$default.DestinationPrefix='0.0.0.0/0';$default.InterfaceIndex=9
+$script:routes=@($owned,$default)
+Check (& $rankCandidate $c $owned) $false
+$script:routes+=@($tun)
+Check (& $rankCandidate $c $owned) $true
+$tie=$tun.PSObject.Copy();$tie.InstanceID='tie';$tie.InterfaceIndex=9
+$script:routes+=@($tie)
+Check (& $rankCandidate $c $owned) $false
+Check ([bool](Get-RepairPlan $c $f $x 2)) $false

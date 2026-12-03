@@ -8,7 +8,7 @@ function Is-FakeIPv4([string]$Text) {
 function Get-RepairPlan($Before,$First,$Second,[int]$AttemptsLastHour) {
     if (!$Before -or !$First -or !$Second) { return }
     if ($AttemptsLastHour -lt 0 -or $AttemptsLastHour -ge 2) { return }
-    if (!$Before.VerifiedHttps -or !$Before.AdapterId -or !$Before.NextHop -or
+    if ($Before.Route -ne 'tun' -or $Before.ExistingHostRoute -or !$Before.NextHopOnLink -or !$Before.VerifiedHttps -or !$Before.AdapterId -or !$Before.NextHop -or
         !($Before.NextHop -as [ipaddress]) -or ([ipaddress]$Before.NextHop).AddressFamily -ne 'InterNetwork' -or
         $Before.NextHop -eq '0.0.0.0') { return }
     $gap=($Second.At-$First.At).TotalSeconds
