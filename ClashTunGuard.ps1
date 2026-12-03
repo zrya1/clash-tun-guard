@@ -12,10 +12,10 @@ function Get-RepairPlan($Before,$First,$Second,[int]$AttemptsLastHour) {
         !($Before.NextHop -as [ipaddress]) -or ([ipaddress]$Before.NextHop).AddressFamily -ne 'InterNetwork' -or
         $Before.NextHop -eq '0.0.0.0') { return }
     $gap=($Second.At-$First.At).TotalSeconds
-    $age=($Second.At-$Before.At).TotalSeconds
-    if ($gap -lt 35 -or $gap -gt 660 -or $Before.At -gt $First.At -or $age -gt 3600) { return }
+
+    if ($gap -lt 35 -or $gap -gt 660 -or $Before.At -gt $First.At) { return }
     foreach ($x in @($First,$Second)) {
-        if (!$x.ClashRunning -or !$x.TunConfirmedOn -or !$x.AdapterUp -or
+        if ($x.VerifiedHttps -or ($First.NetworkIdentity -ne $Second.NetworkIdentity) -or ($Before.NetworkIdentity -and $Before.NetworkIdentity -ne $x.NetworkIdentity) -or !$x.ClashRunning -or !$x.TunConfirmedOn -or !$x.AdapterUp -or
             $x.AdapterId -ne $Before.AdapterId -or $x.AdapterIndex -ne $Before.AdapterIndex -or
             $x.NextHop -ne $Before.NextHop -or !$x.NextHopOnLink -or
             $x.Route -ne 'other' -or $x.ProxyHttp -ne 401 -or $x.ExistingHostRoute) { return }
@@ -23,25 +23,9 @@ function Get-RepairPlan($Before,$First,$Second,[int]$AttemptsLastHour) {
     if (!(Is-FakeIPv4 $Second.FakeIp) -or $Second.FakeIp -ne $First.FakeIp -or
         $Second.FakeIp -ne $Before.FakeIp -or $Second.FakeIp -eq $Before.NextHop) { return }
     [pscustomobject]@{ DestinationPrefix="$($Second.FakeIp)/32"; InterfaceIndex=[int]$Second.AdapterIndex
-        NextHop=$Before.NextHop; PolicyStore='ActiveStore'; ValidLifetime=[timespan]::FromMinutes(5)
-        PreferredLifetime=[timespan]::FromMinutes(5) }
+        NextHop=$Before.NextHop; PolicyStore='ActiveStore'; ValidLifetime=[timespan]::FromMinutes(15)
+        PreferredLifetime=[timespan]::FromMinutes(15) }
 }
-function Invoke-RepairTrial($Plan,[scriptblock]$StillValid,[scriptblock]$Add,[scriptblock]$Verify,[scriptblock]$Undo) {
-    if (!$Plan -or !(& $StillValid $Plan)) { return 'skipped' }
-    $owned=$null
-    try {
-        $owned=& $Add $Plan
-        if (!$owned) { return 'add-unconfirmed' }
-        if (& $Verify $Plan) { return 'verified' }
-    } catch {
-        if (!$owned) { return 'add-unconfirmed' }
-    }
-    try { & $Undo $owned | Out-Null; return 'rolled-back' }
-    catch { return 'rollback-unverified' }
-}
-
-#requires -Version 5.1
-# Native adapter for the lab only. Importing this file never writes a route.
 $script:CtgTarget = 'codex-cloud-backend.chatgpt.com'
 function Get-CtgMihomo {
     $a=@(Get-NetAdapter -Name 'Mihomo' -ErrorAction Stop | Where-Object Status -eq 'Up')
@@ -63,7 +47,7 @@ function Get-CtgActiveExact([string]$Prefix) {
 }
 function Assert-CtgPlanCurrent($Plan,[guid]$ExpectedInterface) {
     $ip=Get-CtgTargetAddress
-    if($Plan.DestinationPrefix -cne "$ip/32" -or $Plan.PolicyStore -ne 'ActiveStore' -or $Plan.ValidLifetime.TotalSeconds -lt 1 -or $Plan.ValidLifetime.TotalSeconds -gt 300){throw 'Invalid or stale route plan'}
+    if($Plan.DestinationPrefix -cne "$ip/32" -or $Plan.PolicyStore -ne 'ActiveStore' -or $Plan.ValidLifetime.TotalSeconds -lt 1 -or $Plan.ValidLifetime.TotalSeconds -gt 900){throw 'Invalid or stale route plan'}
     $tun=Get-CtgMihomo
     if([guid]$tun.InterfaceGuid -ne $ExpectedInterface -or $tun.InterfaceIndex -ne $Plan.InterfaceIndex){throw 'TUN adapter changed'}
     if(@(Get-CtgActiveExact $Plan.DestinationPrefix).Count){throw 'Exact route already present'}
@@ -75,7 +59,7 @@ function Add-CtgTrialRoute($Plan,[guid]$ExpectedInterface) {
     Assert-CtgPlanCurrent $Plan $ExpectedInterface
     $id=[Security.Principal.WindowsIdentity]::GetCurrent()
     if(!([Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))){throw 'Administrator required; no write'}
-    $r=New-NetRoute -DestinationPrefix $Plan.DestinationPrefix -InterfaceIndex $Plan.InterfaceIndex -NextHop $Plan.NextHop -PolicyStore ActiveStore -ValidLifetime $Plan.ValidLifetime -PreferredLifetime $Plan.ValidLifetime -ErrorAction Stop
+    $r=New-NetRoute -DestinationPrefix $Plan.DestinationPrefix -InterfaceIndex $Plan.InterfaceIndex -NextHop $Plan.NextHop -PolicyStore ActiveStore -RouteMetric (Get-Random -Minimum 1000 -Maximum 30000) -ValidLifetime $Plan.ValidLifetime -PreferredLifetime $Plan.ValidLifetime -ErrorAction Stop
     if(!$r){throw 'Creation not verifiable'}
     $r
 }
@@ -101,8 +85,26 @@ function Test-TunOn {
     $v=@(Select-String -LiteralPath $p -Pattern '^enable_tun_mode:\s*(true|false)\s*$' -ErrorAction Stop)
     return ($v.Count -eq 1 -and $v[0].Matches[0].Groups[1].Value -eq 'true')
 }
+function Test-CtgRuntimeTun {
+    $pipes=@([IO.Directory]::GetFiles('\\.\pipe\','verge-mihomo-production-*'))
+    if($pipes.Count -ne 1){throw 'runtime-pipe-ambiguous'}
+    $pipe=[IO.Pipes.NamedPipeClientStream]::new('.',[IO.Path]::GetFileName($pipes[0]),[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous)
+    try {
+        $pipe.Connect(1000)
+        $req=[Text.Encoding]::ASCII.GetBytes("GET /configs HTTP/1.0`r`nHost: localhost`r`nConnection: close`r`n`r`n")
+        $pipe.Write($req,0,$req.Length)
+        $reader=[IO.StreamReader]::new($pipe)
+        $read=$reader.ReadToEndAsync()
+        if(!$read.Wait(1800)){throw 'runtime-config-timeout'}
+        $parts=$read.Result -split "\r\n\r\n",2
+        if($parts.Count -ne 2 -or $parts[0] -notmatch '^HTTP/1\.[01] 200 '){throw 'runtime-config-unavailable'}
+        $config=$parts[1] | ConvertFrom-Json
+        if($config.tun.enable -isnot [bool]){throw 'runtime-tun-unknown'}
+        return $config.tun.enable
+    }finally{$pipe.Dispose()}
+}
 function Test-ClashOn {
-    (Test-TunOn) -and [bool](Get-Process -Name clash-verge -ErrorAction SilentlyContinue) -and [bool](Get-Process -Name verge-mihomo,mihomo -ErrorAction SilentlyContinue)
+    (Test-TunOn) -and (Test-CtgRuntimeTun) -and [bool](Get-Process -Name clash-verge -ErrorAction SilentlyContinue) -and [bool](Get-Process -Name verge-mihomo,mihomo -ErrorAction SilentlyContinue)
 }
 function Test-CtgProxy {
     $code=& "$env:SystemRoot\System32\curl.exe" -q -4 --silent --noproxy example.invalid --proxy http://127.0.0.1:7897 --max-time 7 -o NUL -w '%{http_code}' "https://$script:CtgTarget/"
@@ -123,52 +125,172 @@ function Save-CtgState($path,$s) {
     [IO.File]::WriteAllText($tmp,($s | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
     if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,("$path.prev"))}else{[IO.File]::Move($tmp,$path)}
 }
-function Invoke-CtgCycle($s,$current,[switch]$Apply) {
-    if($current.Route -eq 'tun') {
-        $s.First=$null
-        if($current.VerifiedHttps -and !$current.ExistingHostRoute -and $current.NextHopOnLink){$s.Before=$current}
-        return 'healthy-no-write'
-    }
-    if($current.Route -ne 'other' -or $current.ProxyHttp -ne 401 -or !$current.NextHopOnLink){
-        $s.First=$null
-        return 'uncertain-no-write'
-    }
-    if(!$s.First){$s.First=$current;return 'first-sample-no-write'}
-    $first=Convert-CtgStamp $s.First
-    $gap=($current.At-$first.At).TotalSeconds
-    if($gap -lt 35 -and $gap -ge 0){return 'samples-too-close-no-write'}
-    $s.First=$current
-    $b=Convert-CtgStamp $s.Before
-    $s.Attempts=@($s.Attempts | Where-Object {$_ -and ([datetime]$_).ToUniversalTime() -gt $current.At.AddHours(-1)})
-    $plan=Get-RepairPlan $b $first $current $s.Attempts.Count
-    if(!$plan){return 'no-valid-plan-no-write'}
-    if(!$Apply){return 'repair-plan-ready-preview-no-write'}
-    $gid=[guid]$current.AdapterId
-    $s.Attempts+=@($current.At.ToString('o'))
+function Get-CtgOwned($receipt,$cur) {
+    if(!$receipt -or $receipt.NetworkIdentity -ne $cur.NetworkIdentity -or $receipt.AdapterId -ne $cur.AdapterId -or $receipt.InterfaceIndex -ne $cur.AdapterIndex -or
+       $receipt.Prefix -ne "$($cur.FakeIp)/32" -or $receipt.NextHop -ne $cur.NextHop){return}
+    $rows=@(Get-CtgActiveExact $receipt.Prefix)
+    if($rows.Count -ne 1){return}
+    $r=$rows[0]
+    $remaining=$r.ValidLifetime.TotalSeconds
+    if($receipt.PolicyStore -ne 'ActiveStore' -or $remaining -le 0 -or $remaining -gt 902 -or $r.InterfaceIndex -ne $receipt.InterfaceIndex -or
+       $r.NextHop -ne $receipt.NextHop -or $r.InstanceID -cne $receipt.InstanceID -or
+       $r.RouteMetric -ne $receipt.Metric -or $r.CompartmentId -ne $receipt.CompartmentId){return}
+    $expected=([datetime]$receipt.Expires).ToUniversalTime()
+    if([math]::Abs(($expected-[datetime]::UtcNow).TotalSeconds-$remaining) -le 3){$r}
+}
+function Update-CtgReceipt($s,$r,$cur) {
+    $now=[datetime]::UtcNow
+    $s.Owned=[pscustomobject]@{Prefix=$r.DestinationPrefix; InterfaceIndex=$r.InterfaceIndex; AdapterId=$cur.AdapterId
+        NextHop=$r.NextHop; InstanceID=$r.InstanceID; Metric=$r.RouteMetric; CompartmentId=$r.CompartmentId
+        NetworkIdentity=$cur.NetworkIdentity; Written=$now.ToString('o'); Expires=$now.AddSeconds($r.ValidLifetime.TotalSeconds).ToString('o'); Verified=$false; PolicyStore='ActiveStore'}
     Save-CtgState $statePath $s
-    Invoke-RepairTrial $plan {
-        param($p)
-        try {
-            if(!(Test-ClashOn) -or (Test-CtgProxy) -ne 401){return $false}
-            Assert-CtgPlanCurrent $p $gid
-            return $true
-        }catch{return $false}
-    } {param($p) Add-CtgTrialRoute $p $gid} {param($p) Test-CtgTrialRoute $p $gid} {param($r) Remove-CtgTrialRoute $r}
+}
+function Test-CtgPrefix($prefix,$ip) {
+    $net,$len=$prefix.Split('/')
+    $a=([ipaddress]$net).GetAddressBytes()
+    $b=([ipaddress]$ip).GetAddressBytes()
+    for($i=0;$i -lt [int]$len;$i++){
+        $j=$i -shr 3
+        if((($a[$j] -bxor $b[$j]) -band (128 -shr ($i % 8))) -ne 0){return $false}
+    }
+    return $true
+}
+function Test-CtgNativeCandidate($cur,$owned) {
+    $rows=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object {
+        $_.CompartmentId -eq $owned.CompartmentId -and $_.InstanceID -ne $owned.InstanceID -and (Test-CtgPrefix $_.DestinationPrefix $cur.FakeIp)
+    } | Select-Object *,@{n='Length';e={[int]$_.DestinationPrefix.Split('/')[1]}},@{n='Cost';e={[long]$_.InterfaceMetric+[long]$_.RouteMetric}} |
+        Sort-Object @{e='Length';Descending=$true},Cost)
+    if(!$rows.Count){return $false}
+    $top=@($rows | Where-Object {$_.Length -eq $rows[0].Length -and $_.Cost -eq $rows[0].Cost})
+    return ($top.Count -eq 1 -and $top[0].InterfaceIndex -eq $cur.AdapterIndex -and $top[0].NextHop -eq $cur.NextHop)
+}
+function Get-CtgTaskStatus {
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $svc=New-Object -ComObject Schedule.Service
+    $svc.Connect()
+    try{$task=$svc.GetFolder('\').GetTask("Clash TUN Guard-$sid")}
+    catch{if($_.Exception.HResult -in -2147024894,-2147024893){return 'task-missing'};return 'task-query-denied-or-unknown'}
+    return Get-CtgTaskEnabledState $task
+}
+function Get-CtgTaskEnabledState($task){
+    if(!$task){return 'task-missing'}
+    if(!$task.Enabled){return 'task-disabled'}
+    return 'task-enabled'
+}
+function Get-CtgNetworkIdentity {
+    $profiles=@(Get-NetConnectionProfile -ErrorAction Stop | Sort-Object InterfaceIndex | ForEach-Object {
+        '{0}/{1}/{2}' -f $_.InterfaceIndex,$_.InstanceID,$_.Name
+    })
+    if(!$profiles.Count){throw 'network-profile-unknown'}
+    $core=@(Get-Process -Name verge-mihomo,mihomo -ErrorAction SilentlyContinue)
+    if($core.Count -ne 1){throw 'core-identity-ambiguous'}
+    $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks
+    $data="$boot/$($core[0].Id)/$($profiles -join '|')"
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{[Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($data)))}finally{$sha.Dispose()}
+}
+function Get-CtgFreshMapping($tun) {
+    # Send an A query directly to each IPv4 DNS server configured on the TUN.
+    $servers=@((Get-DnsClientServerAddress -InterfaceIndex $tun.InterfaceIndex -AddressFamily IPv4).ServerAddresses)
+    if(!$servers.Count){throw 'tun-dns-unavailable'}
+    $ip=Get-CtgTargetAddress
+    foreach($server in $servers){
+        $answer=@(Resolve-DnsName $script:CtgTarget -Type A -Server $server -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop |
+            Where-Object Type -eq 'A' | Select-Object -ExpandProperty IPAddress -Unique)
+        if($answer.Count -ne 1 -or $answer[0] -ne $ip){throw 'live-fakeip-mapping-mismatch'}
+    }
+    $ip
+}
+function Test-CtgLive($cur) {
+    if((Get-CtgNetworkIdentity) -ne $cur.NetworkIdentity -or !(Test-ClashOn) -or (Get-CtgFreshMapping (Get-CtgMihomo)) -ne $cur.FakeIp -or (Test-CtgProxy) -ne 401){return $false}
+    $a=Get-CtgMihomo
+    $hop=Get-CtgBestRoute $cur.NextHop
+    return ($a.InterfaceGuid -eq [guid]$cur.AdapterId -and $a.InterfaceIndex -eq $cur.AdapterIndex -and
+        $hop.InterfaceIndex -eq $cur.AdapterIndex -and $hop.NextHop -eq '0.0.0.0')
+}
+function New-CtgRepair($s,$cur,$plan) {
+    if($s.Attempts.Count -ge 2){return 'create-hourly-limit'}
+    if(!(Test-CtgLive $cur) -or (Test-CtgHealthy $cur.FakeIp)){return 'live-evidence-changed'}
+    Assert-CtgPlanCurrent $plan $cur.AdapterId
+    $s.Attempts+=@([datetime]::UtcNow.ToString('o'))
+    Save-CtgState $statePath $s
+    $r=Add-CtgTrialRoute $plan $cur.AdapterId
+    Update-CtgReceipt $s $r $cur
+    if(Test-CtgTrialRoute $plan $cur.AdapterId){
+        $s.Owned.Verified=$true
+        return 'guard-created-https-401'
+    }
+    $mine=Get-CtgOwned $s.Owned $cur
+    if($mine){Remove-CtgTrialRoute $mine}
+    return 'guard-create-https-failed'
+}
+function Invoke-CtgCycle($s,$current,[switch]$Apply) {
+    $c=$current
+    $s.Attempts=@($s.Attempts | Where-Object {$_ -and ([datetime]$_).ToUniversalTime() -gt $c.At.AddHours(-1)})
+    if(!$c.TunConfirmedOn -or !$c.ClashRunning){$s.Before=$null;$s.First=$null;return 'tun-off-or-core-stopped'}
+    if($c.ProxyHttp -ne 401){$s.First=$null;return 'proxy-https-failed'}
+    if($c.Route -eq 'tun'){
+        $s.First=$null
+        if(!$c.VerifiedHttps){return 'tun-route-https-failed'}
+        if(!$c.ExistingHostRoute){
+            if($c.NextHopOnLink){$s.Before=$c}
+            $s.Owned=$null
+            return 'native-route-https-401'
+        }
+        $mine=Get-CtgOwned $s.Owned $c
+        if(!$mine){return 'external-or-unconfirmed-host-route'}
+        if(!$s.Owned.Verified){return 'unverified-receipt-await-expiry'}
+        if(!$Apply -or !$c.NextHopOnLink){return 'guard-route-https-401-no-write'}
+        $p=[pscustomobject]@{DestinationPrefix=$mine.DestinationPrefix;InterfaceIndex=$c.AdapterIndex;NextHop=$c.NextHop;PolicyStore='ActiveStore';ValidLifetime=[timespan]::FromMinutes(15)}
+        if(!(Test-CtgLive $c) -or !(Test-CtgTrialRoute $p $c.AdapterId)){return 'guard-recheck-failed'}
+        if(Test-CtgNativeCandidate $c $mine){
+            $mine=Get-CtgOwned $s.Owned $c
+            if(!$mine){return 'ownership-changed'}
+            Remove-CtgTrialRoute $mine
+            $s.Owned=$null
+            $best=Get-CtgBestRoute $c.FakeIp
+            if($best.InterfaceIndex -eq $c.AdapterIndex){
+                if(Test-CtgHealthy $c.FakeIp){return 'native-restored-https-401'}
+                return 'tun-route-https-failed'
+            }
+            return New-CtgRepair $s $c $p
+        }
+        if($mine.ValidLifetime.TotalMinutes -gt 10){return 'guard-route-https-401'}
+        if($s.LastRenew -and $c.At -lt ([datetime]$s.LastRenew).ToUniversalTime().AddMinutes(5)){return 'renew-cooldown'}
+        $s.LastRenew=$c.At.ToString('o')
+        Save-CtgState $statePath $s
+        $mine=Get-CtgOwned $s.Owned $c
+        if(!$mine){return 'ownership-changed'}
+        Set-NetRoute -InputObject $mine -ValidLifetime $p.ValidLifetime -PreferredLifetime $p.ValidLifetime -Confirm:$false
+        $rows=@(Get-CtgActiveExact $p.DestinationPrefix)
+        if($rows.Count -ne 1 -or $rows[0].InstanceID -ne $mine.InstanceID -or $rows[0].RouteMetric -ne $mine.RouteMetric -or
+           [math]::Abs($rows[0].ValidLifetime.TotalSeconds-900) -gt 3){return 'renew-write-unconfirmed'}
+        Update-CtgReceipt $s $rows[0] $c
+        $s.Owned.Verified=Test-CtgTrialRoute $p $c.AdapterId
+        if($s.Owned.Verified){return 'guard-renewed-https-401'}
+        return 'renew-https-failed'
+    }
+    if($c.ExistingHostRoute){$s.First=$null;return 'external-or-unconfirmed-host-route'}
+    if(!$c.NextHopOnLink -or !$s.Before){$s.First=$null;return 'missing-baseline-or-onlink-hop'}
+    if($c.VerifiedHttps){$s.First=$null;return 'other-route-https-working'}
+    if(!$s.First){$s.First=$c;return 'first-sample-no-write'}
+    $first=Convert-CtgStamp $s.First
+    if(($c.At-$first.At).TotalSeconds -in 0..34){return 'samples-too-close-no-write'}
+    $s.First=$c
+    $b=Convert-CtgStamp $s.Before
+    $plan=Get-RepairPlan $b $first $c $s.Attempts.Count
+    if(!$plan){
+        if($s.Attempts.Count -ge 2){return 'create-hourly-limit'}
+        if(($c.At-$first.At).TotalSeconds -gt 660){return 'first-sample-expired'}
+        if($b.FakeIp -ne $c.FakeIp -or $first.FakeIp -ne $c.FakeIp){return 'fakeip-mapping-changed'}
+        return 'identity-or-baseline-rejected'
+    }
+    if(!$Apply){return 'repair-plan-ready-preview-no-write'}
+    New-CtgRepair $s $c $plan
 }
 $statePath=Join-Path $PSScriptRoot 'repair-shadow-state.clixml.json'
-if($Mode -eq 'SelfTest'){
-    $n=[datetime]::UtcNow
-    $b=[pscustomobject]@{At=$n.AddMinutes(-6);AdapterId='1ef8b9ab-38e9-42f8-a96e-04bb28a6cd20';AdapterIndex=42;NextHop='198.18.0.2';FakeIp='198.18.0.11';VerifiedHttps=$true;ExistingHostRoute=$false;NextHopOnLink=$true;Route='tun';ClashRunning=$true;TunConfirmedOn=$true;AdapterUp=$true;ProxyHttp=0}
-    $f=$b.PSObject.Copy();$f.At=$n.AddMinutes(-3);$f.Route='other';$f.ProxyHttp=401;$f.VerifiedHttps=$false
-    $x=$f.PSObject.Copy();$x.At=$n
-    $s=[pscustomobject]@{Before=$null;First=$null;Attempts=@()}
-    if((Invoke-CtgCycle $s $b) -ne 'healthy-no-write' -or (Invoke-CtgCycle $s $f) -ne 'first-sample-no-write' -or (Invoke-CtgCycle $s $x) -ne 'repair-plan-ready-preview-no-write'){throw 'Two-sample fixture failed'}
-    $g=$x.PSObject.Copy();$g.At=$n.AddMinutes(3);$g.Route='tun';$g.ExistingHostRoute=$true
-    if((Invoke-CtgCycle $s $g) -ne 'healthy-no-write' -or $s.First -or $s.Before.At -ne $b.At){throw 'Healthy fixture failed'}
-    'PASS healthy baseline -> two separated failed samples -> narrow repair plan; no writes'
-    'PASS recovered route clears confirmation, repaired route is not learned'
-    return
-}
+if($Mode -eq 'Preview'){Get-CtgTaskStatus}
+if($Mode -eq 'SelfTest'){. (Join-Path $PSScriptRoot 'SelfTest.ps1');return}
 $m=[Threading.Mutex]::new($false,'Local\ClashTunGuardRepairCandidate')
 $lock=$false
 try {
@@ -176,11 +298,12 @@ try {
     if(!$lock){'busy-no-write';return}
     $s=[pscustomobject]@{Before=$null;First=$null;Attempts=@()}
     if(Test-Path -LiteralPath $statePath){$s=Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json}
+    foreach($field in 'Owned','LastRenew'){if(!$s.PSObject.Properties[$field]){$s | Add-Member NoteProperty $field $null}}
     if(!(Test-ClashOn)){
-        $s.First=$null;$s.Before=$null;Save-CtgState $statePath $s;'tun-off-no-write';return
+        $s.First=$null;$s.Before=$null;if($Mode -eq 'Repair'){Save-CtgState $statePath $s};'tun-off-no-write';return
     }
     $a=Get-CtgMihomo
-    $ip=Get-CtgTargetAddress
+    $ip=Get-CtgFreshMapping $a
     $r=Get-CtgBestRoute $ip
     $healthy=$r.InterfaceIndex -eq $a.InterfaceIndex
     $b=Convert-CtgStamp $s.Before
@@ -188,10 +311,10 @@ try {
     $onLink=$false
     if($nh -and $nh -ne '0.0.0.0'){$hop=Get-CtgBestRoute $nh;$onLink=$hop.InterfaceIndex -eq $a.InterfaceIndex -and $hop.NextHop -eq '0.0.0.0'}
     $cur=[pscustomobject]@{At=[datetime]::UtcNow;AdapterId=[string]$a.InterfaceGuid;AdapterIndex=[int]$a.InterfaceIndex;NextHop=$nh
-        FakeIp=$ip;VerifiedHttps=($healthy -and (Test-CtgHealthy $ip));ExistingHostRoute=[bool]@(Get-CtgActiveExact "$ip/32").Count
+        NetworkIdentity=(Get-CtgNetworkIdentity);FakeIp=$ip;VerifiedHttps=(Test-CtgHealthy $ip);ExistingHostRoute=[bool]@(Get-CtgActiveExact "$ip/32").Count
         NextHopOnLink=$onLink;Route=$(if($healthy){'tun'}else{'other'});ClashRunning=$true;TunConfirmedOn=$true;AdapterUp=$true
-        ProxyHttp=$(if($healthy){0}else{Test-CtgProxy})}
+        ProxyHttp=(Test-CtgProxy)}
     $result=Invoke-CtgCycle $s $cur -Apply:($Mode -eq 'Repair')
-    Save-CtgState $statePath $s
+    if($Mode -eq 'Repair'){Save-CtgState $statePath $s}
     $result
 }finally{if($lock){$m.ReleaseMutex()};$m.Dispose()}
