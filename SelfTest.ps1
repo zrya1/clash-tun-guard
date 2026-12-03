@@ -1,6 +1,7 @@
 # All adapter mutations and probes below use only in-memory fixtures.
 function Check($actual,$expected){if($actual -ne $expected){throw "Expected $expected, got $actual"}; "PASS $expected"}
 function Save-CtgState($path,$s) {}
+$liveProbe=(Get-Item Function:Test-CtgLive).ScriptBlock
 function Test-CtgLive($c){$true}
 function Assert-CtgPlanCurrent($p,$guid){}
 function Get-CtgActiveExact($prefix){if($script:row){$script:row}}
@@ -58,3 +59,11 @@ $tie=$tun.PSObject.Copy();$tie.InstanceID='tie';$tie.InterfaceIndex=9
 $script:routes+=@($tie)
 Check (& $rankCandidate $c $owned) $false
 Check ([bool](Get-RepairPlan $c $f $x 2)) $false
+function Get-CtgNetworkIdentity {'test-network'}
+function Test-ClashOn {$true}
+function Get-CtgMihomo {[pscustomobject]@{InterfaceGuid=('{'+$c.AdapterId+'}');InterfaceIndex=42}}
+function Get-CtgFreshMapping($tun){$c.FakeIp}
+function Test-CtgProxy {401}
+function Get-CtgBestRoute($ip){[pscustomobject]@{InterfaceIndex=42;NextHop='0.0.0.0'}}
+$c | Add-Member NoteProperty NetworkIdentity 'test-network'
+Check (& $liveProbe $c) $true

@@ -205,7 +205,7 @@ function Test-CtgLive($cur) {
     if((Get-CtgNetworkIdentity) -ne $cur.NetworkIdentity -or !(Test-ClashOn) -or (Get-CtgFreshMapping (Get-CtgMihomo)) -ne $cur.FakeIp -or (Test-CtgProxy) -ne 401){return $false}
     $a=Get-CtgMihomo
     $hop=Get-CtgBestRoute $cur.NextHop
-    return ($a.InterfaceGuid -eq [guid]$cur.AdapterId -and $a.InterfaceIndex -eq $cur.AdapterIndex -and
+    return (([guid]$a.InterfaceGuid) -eq [guid]$cur.AdapterId -and $a.InterfaceIndex -eq $cur.AdapterIndex -and
         $hop.InterfaceIndex -eq $cur.AdapterIndex -and $hop.NextHop -eq '0.0.0.0')
 }
 function New-CtgRepair($s,$cur,$plan) {

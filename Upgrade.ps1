@@ -1,7 +1,7 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
 [CmdletBinding()]
-param([switch]$Rollback)
+param([switch]$Rollback,[switch]$RefreshCandidate)
 $ErrorActionPreference='Stop'
 $root=Join-Path $env:ProgramFiles 'ClashTunGuard'
 $backup=Join-Path $root 'backup-before-v03'
@@ -17,6 +17,10 @@ if(!$t.Enabled -or $t.Definition.Actions.Count -ne 1 -or $t.Definition.Actions.I
 $ps="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 & $ps -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'ClashTunGuard.ps1') -Mode SelfTest
 if($LASTEXITCODE){throw 'Candidate self-test failed'}
+if($RefreshCandidate){
+    if($Rollback -or !(Test-Path (Join-Path $backup 'complete'))){throw 'Expected a backed-up candidate installation'}
+    $backup=Join-Path $root ('backup-candidate-'+[datetime]::UtcNow.ToString('yyyyMMddHHmmss'))
+}
 if(!$Rollback -and (Test-Path $backup)){throw 'Prior backup exists; inspect before upgrading'}
 if($Rollback -and !(Test-Path (Join-Path $backup 'complete'))){throw 'No verified backup'}
 $originalXml=$t.Xml
